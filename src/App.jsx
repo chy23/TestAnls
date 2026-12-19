@@ -1,12 +1,29 @@
 // 網站建立自楊家驊老師 The website was created by Teacher ChiahuaYang
-import React, { useState, useEffect } from 'react';
-import { Upload, FileText, Download, Plus, Trash2, Settings, Table as TableIcon, Sparkles, Key, AlertCircle, Loader2, LayoutGrid, CheckCircle2, FileUp, ExternalLink, Info, X, History, Tag, Eye, EyeOff, Cpu, Cloud } from 'lucide-react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { Upload, FileText, Download, Plus, Trash2, Settings, Table as TableIcon, Sparkles, Key, AlertCircle, Loader2, LayoutGrid, CheckCircle2, FileUp, ExternalLink, Info, X, History, Tag, Eye, EyeOff, Cpu, Cloud, ChevronUp, ChevronDown, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import { saveAs } from 'file-saver';
 import syllabusData from './data/syllabus.json';
 import ModelHubManager from './components/ModelHubManager';
 
+const DEFAULT_GEMINI_MODELS = [
+  { id: 'gemini-3.8-flash', name: 'Gemini-3.8-Flash', requireConfirmation: false },
+  { id: 'gemini-helium', name: 'Gemini-Helium', requireConfirmation: false },
+  { id: 'gemini-4-hydrogen', name: 'Gemini-4-Hydrogen', requireConfirmation: false },
+  { id: 'gemini-4-neon', name: 'Gemini-4-Neon', requireConfirmation: true },
+  { id: 'gemini-4-carbon', name: 'Gemini-4-Carbon', requireConfirmation: true },
+];
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 // ─── 版本更新紀錄 ───────────────────────────────────────────
 const CHANGELOG = [
+  {
+    version: 'v2.13.0',
+    date: '2026-12-19',
+    title: '升級 Gemini 多模型備援機制（指數退避重試 + 預設/微調順序雙模式）',
+    details: '① 預設調用順序升級為：gemini-3.8-flash（自動）→ gemini-helium（自動）→ gemini-4-hydrogen（自動）→ gemini-4-neon（調用前詢問）→ gemini-4-carbon（調用前詢問），並移除已停用的 gemini-4-argon；② 單一模型遇 HTTP 429 / 5xx 採指數退避自動重試，其餘 4xx 或回傳內容/JSON 解析無效則即時切換下一順位；③ 確認視窗支援勾選「本次作業不再詢問」、略過與取消作業；④ 新增「預設順序 / 微調順序」雙模式設定面板（自動存入 localStorage），支援上下調整順位、切換詢問/自動與一鍵重設，並自動過濾已下架模型、補入新模型。',
+    bugFixes: [],
+  },
   {
     version: 'v2.12.0',
     date: '2026-11-19',
@@ -277,14 +294,81 @@ export default function App() {
   const [showChangelog, setShowChangelog] = useState(false);
   const [showConfirmReset, setShowConfirmReset] = useState(false);
   const [modelConfirmDialog, setModelConfirmDialog] = useState(null);
+  const [rememberModelChoice, setRememberModelChoice] = useState(true);
   const [showApiKey, setShowApiKey] = useState(false);
   const [isDraggingSyllabus, setIsDraggingSyllabus] = useState(false);
   const [isDraggingTestPaper, setIsDraggingTestPaper] = useState(false);
 
-  const confirmModelUsage = (modelName) => {
+  const [modelOrderMode, setModelOrderMode] = useState(() => {
+    try {
+      const saved = localStorage.getItem('test_anls_model_mode');
+      return saved === 'custom' ? 'custom' : 'default';
+    } catch { return 'default'; }
+  });
+  const [customModelOrder, setCustomModelOrder] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('test_anls_custom_models') || 'null');
+      if (Array.isArray(saved) && saved.length > 0) {
+        const defaultMap = new Map(DEFAULT_GEMINI_MODELS.map(m => [m.id, m]));
+        const synced = saved
+          .filter(m => m && defaultMap.has(m.id))
+          .map(m => ({ ...defaultMap.get(m.id), requireConfirmation: Boolean(m.requireConfirmation) }));
+        DEFAULT_GEMINI_MODELS.forEach(m => {
+          if (!synced.some(s => s.id === m.id)) synced.push({ ...m });
+        });
+        return synced;
+      }
+    } catch { /* ignore */ }
+    return DEFAULT_GEMINI_MODELS.map(m => ({ ...m }));
+  });
+
+  const activeModelOrder = useMemo(
+    () => (modelOrderMode === 'custom' ? customModelOrder : DEFAULT_GEMINI_MODELS),
+    [modelOrderMode, customModelOrder]
+  );
+  const activeModelOrderRef = useRef(activeModelOrder);
+  useEffect(() => { activeModelOrderRef.current = activeModelOrder; }, [activeModelOrder]);
+
+  useEffect(() => {
+    try { localStorage.setItem('test_anls_model_mode', modelOrderMode); } catch { /* ignore */ }
+  }, [modelOrderMode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        'test_anls_custom_models',
+        JSON.stringify(customModelOrder.map(m => ({ id: m.id, requireConfirmation: Boolean(m.requireConfirmation) })))
+      );
+    } catch { /* ignore */ }
+  }, [customModelOrder]);
+
+  const moveCustomModel = (index, direction) => {
+    setCustomModelOrder(prev => {
+      const targetIdx = index + direction;
+      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+      const next = [...prev];
+      [next[index], next[targetIdx]] = [next[targetIdx], next[index]];
+      return next;
+    });
+  };
+
+  const toggleCustomModelConfirm = (id) => {
+    setCustomModelOrder(prev => prev.map(m => m.id === id ? { ...m, requireConfirmation: !m.requireConfirmation } : m));
+  };
+
+  const resetCustomModelOrder = () => {
+    setCustomModelOrder(DEFAULT_GEMINI_MODELS.map(m => ({ ...m })));
+  };
+
+  const approvedModelsRef = useRef(new Set());
+  const declinedModelsRef = useRef(new Set());
+
+  const confirmModelUsage = (model) => {
+    setRememberModelChoice(true);
     return new Promise((resolve) => {
       setModelConfirmDialog({
-        modelName,
+        modelName: model.name || model.id,
+        modelId: model.id,
         resolve,
       });
     });
@@ -293,6 +377,8 @@ export default function App() {
   const doReset = () => {
     localStorage.removeItem('testAnls_basicInfo');
     localStorage.removeItem('testAnls_tableData');
+    approvedModelsRef.current.clear();
+    declinedModelsRef.current.clear();
     setSyllabusFiles([]);
     setTestPaperFile(null);
     setTableData([{ id: Date.now(), unitName: '', learningPerformance: '', learningContent: '', questionType: '選擇題', cognitiveScores: { knowledge: { count: 0, score: 0 }, application: { count: 0, score: 0 }, evaluation: { count: 0, score: 0 } } }]);
@@ -908,95 +994,142 @@ ${syllabusText ? `【參考課本/教材內容】：\n${syllabusText.slice(0, 40
       2. 務必讓「學習表現」與「學習內容」只填寫課綱編碼，絕對不要包含任何中文說明文字。
       請只回傳 JSON，不要包含任何 markdown 語法 (不要有 \`\`\`json 等) 或額外的說明文字。`);
 
-      const MODEL_FALLBACK_CHAIN = [
-        'gemini-3.8-flash',
-        'gemini-4-hydrogen',
-        'gemini-4-argon',
-        'gemini-4-neon',
-        'gemini-4-carbon',
-      ];
+      declinedModelsRef.current.clear();
+
+      const extractHttpStatus = (err) => {
+        if (typeof err?.status === 'number') return err.status;
+        if (typeof err?.statusCode === 'number') return err.statusCode;
+        const m = String(err?.message || '').match(/\b(4\d{2}|5\d{2})\b/);
+        return m ? Number(m[1]) : null;
+      };
+
+      const callModelWithRetry = async (model, retries = 3) => {
+        let delay = 1000;
+        let retryLastErr = null;
+        for (let attempt = 0; attempt < retries; attempt++) {
+          try {
+            setLoadingText(`正在使用 ${model.name} 分析考卷${attempt > 0 ? `（第 ${attempt + 1}/${retries} 次重試）` : ''}...`);
+            const res = await ai.models.generateContent({
+              model: model.id,
+              contents,
+              config: { responseMimeType: "application/json" }
+            });
+            const rawText = res?.text;
+            if (!rawText || !rawText.trim()) {
+              const invalidErr = new Error("模型回傳內容為空");
+              invalidErr.nonRetryable = true;
+              throw invalidErr;
+            }
+            const parsed = parseAiJsonResponse(rawText);
+            if (!parsed || !Array.isArray(parsed.rows) || parsed.rows.length === 0) {
+              const invalidErr = new Error("模型回傳的 JSON 格式無效或未包含有效題目資料");
+              invalidErr.nonRetryable = true;
+              throw invalidErr;
+            }
+            return parsed;
+          } catch (modelErr) {
+            if (modelErr.nonRetryable) throw modelErr;
+            const status = extractHttpStatus(modelErr);
+            const msg = String(modelErr?.message || '');
+            if (status === 401 || status === 403 || (status === 400 && msg.toLowerCase().includes('api key')) || msg.toLowerCase().includes('api_key_invalid')) {
+              const fatalErr = new Error(status === 403 ? "Gemini API 權限不足或 API Key 已受限 (403)。" : "Gemini API Key 無效，請確認 API Key 是否填寫正確。");
+              fatalErr.fatal = true;
+              throw fatalErr;
+            }
+            if (status !== null && status !== 429 && status < 500) {
+              modelErr.nonRetryable = true;
+              throw modelErr;
+            }
+            retryLastErr = modelErr;
+          }
+
+          if (attempt < retries - 1) {
+            setLoadingText(`模型 ${model.name} 暫時忙碌，${delay / 1000} 秒後指數退避重試...`);
+            await sleep(delay);
+            delay *= 2;
+          }
+        }
+        throw retryLastErr || new Error(`模型 ${model.id} 呼叫失敗`);
+      };
 
       // 嘗試備援鏈中的每一個模型
-      let response = null;
+      let parsedData = null;
       let usedModel = null;
       let lastError = null;
 
-      for (const modelName of MODEL_FALLBACK_CHAIN) {
-        if (modelName.startsWith('gemini-4') && modelName !== 'gemini-4-hydrogen') {
-          setLoadingText(`等待確認是否調用 ${modelName}...`);
-          const decision = await confirmModelUsage(modelName);
-          if (decision === 'cancel') {
-            throw new Error(`已取消分析（未調用 ${modelName}）`);
-          }
-          if (decision === 'skip') {
-            console.warn(`使用者選擇略過 ${modelName}，切換至下一個備援模型...`);
-            continue;
+      for (const model of activeModelOrderRef.current) {
+        if (model.requireConfirmation) {
+          if (!approvedModelsRef.current.has(model.id)) {
+            if (declinedModelsRef.current.has(model.id)) {
+              console.warn(`已略過 ${model.id}，切換至下一個備援模型...`);
+              continue;
+            }
+            setLoadingText(`等待確認是否調用 ${model.name}...`);
+            const decision = await confirmModelUsage(model);
+            if (decision === 'cancel') {
+              throw new Error(`已取消分析（未調用 ${model.name}）`);
+            }
+            if (decision === 'skip') {
+              declinedModelsRef.current.add(model.id);
+              console.warn(`使用者選擇略過 ${model.id}，切換至下一個備援模型...`);
+              continue;
+            }
+            if (decision === 'approve_all') {
+              approvedModelsRef.current.add(model.id);
+            }
           }
         }
 
         try {
-          response = await ai.models.generateContent({ 
-            model: modelName, 
-            contents,
-            config: { responseMimeType: "application/json" }
-          });
-          usedModel = modelName;
+          parsedData = await callModelWithRetry(model);
+          usedModel = model.id;
           break;
         } catch (modelErr) {
           lastError = modelErr;
-          console.warn(`模型 ${modelName} 失敗，嘗試下一個...`, modelErr.message);
+          if (modelErr.fatal) {
+            throw modelErr;
+          }
+          console.warn(`模型 ${model.id} 失敗，嘗試下一個...`, modelErr.message);
         }
       }
 
-      if (!response) {
-        throw lastError || new Error("所有備援模型均無法完成分析，請稍後再試。");
+      if (!parsedData) {
+        throw lastError || new Error("所有備援模型均無法完成分析或解析為有效格式，請稍後再試。");
       }
 
-      const responseText = response.text;
-      
-      try {
-        const parsedData = parseAiJsonResponse(responseText);
-        
-        // Auto-fill basic info
-        setBasicInfo(prev => ({
-          ...prev,
-          academicYear: parsedData.academicYear || prev.academicYear,
-          semester: parsedData.semester || prev.semester,
-          grade: parsedData.grade || prev.grade,
-          subject: parsedData.subject || prev.subject,
-        }));
+      // Auto-fill basic info
+      setBasicInfo(prev => ({
+        ...prev,
+        academicYear: parsedData.academicYear || prev.academicYear,
+        semester: parsedData.semester || prev.semester,
+        grade: parsedData.grade || prev.grade,
+        subject: parsedData.subject || prev.subject,
+      }));
 
-        if (Array.isArray(parsedData.rows) && parsedData.rows.length > 0) {
-          // Normalize rows so that same unitName has identical learningPerformance and learningContent
-          const unitsMap = {};
-          parsedData.rows.forEach(row => {
-            const uName = row.unitName || '未命名單元';
-            if (!unitsMap[uName]) unitsMap[uName] = { perf: new Set(), cont: new Set() };
-            if (row.learningPerformance) row.learningPerformance.split(/[,\n、]/).map(s => s.trim()).filter(Boolean).forEach(s => unitsMap[uName].perf.add(s));
-            if (row.learningContent) row.learningContent.split(/[,\n、]/).map(s => s.trim()).filter(Boolean).forEach(s => unitsMap[uName].cont.add(s));
-          });
+      // Normalize rows so that same unitName has identical learningPerformance and learningContent
+      const unitsMap = {};
+      parsedData.rows.forEach(row => {
+        const uName = row.unitName || '未命名單元';
+        if (!unitsMap[uName]) unitsMap[uName] = { perf: new Set(), cont: new Set() };
+        if (row.learningPerformance) row.learningPerformance.split(/[,\n、]/).map(s => s.trim()).filter(Boolean).forEach(s => unitsMap[uName].perf.add(s));
+        if (row.learningContent) row.learningContent.split(/[,\n、]/).map(s => s.trim()).filter(Boolean).forEach(s => unitsMap[uName].cont.add(s));
+      });
 
-          const newData = parsedData.rows.map((row, index) => {
-            const uName = row.unitName || '未命名單元';
-            return {
-              id: Date.now() + index,
-              unitName: uName,
-              learningPerformance: Array.from(unitsMap[uName].perf).join('\n'),
-              learningContent: Array.from(unitsMap[uName].cont).join('\n'),
-              questionType: row.questionType || '選擇題',
-              cognitiveScores: row.cognitiveScores || {
-                knowledge: { count: 0, score: 0 }, application: { count: 0, score: 0 }, evaluation: { count: 0, score: 0 }
-              }
-            };
-          });
-          setTableData(newData);
-          setSuccessMsg(`AI 分析成功！（使用模型：${usedModel}）試卷基本設定與雙向細目表已自動更新。`);
-        } else {
-          setError("AI 分析成功，但無法解析為有效的表格格式，請重試。");
-        }
-      } catch (e) {
-         setError("AI 回傳的資料格式有誤，無法解析為 JSON。");
-      }
+      const newData = parsedData.rows.map((row, index) => {
+        const uName = row.unitName || '未命名單元';
+        return {
+          id: Date.now() + index,
+          unitName: uName,
+          learningPerformance: Array.from(unitsMap[uName].perf).join('\n'),
+          learningContent: Array.from(unitsMap[uName].cont).join('\n'),
+          questionType: row.questionType || '選擇題',
+          cognitiveScores: row.cognitiveScores || {
+            knowledge: { count: 0, score: 0 }, application: { count: 0, score: 0 }, evaluation: { count: 0, score: 0 }
+          }
+        };
+      });
+      setTableData(newData);
+      setSuccessMsg(`AI 分析成功！（使用模型：${usedModel}）試卷基本設定與雙向細目表已自動更新。`);
     } catch (err) {
       setError(err.message || "分析過程中發生錯誤，請確認 API Key 是否正確。");
     } finally {
@@ -1193,20 +1326,113 @@ ${syllabusText ? `【參考課本/教材內容】：\n${syllabusText.slice(0, 40
                       />
                     </div>
                   ) : (
-                    <div className="space-y-1.5">
-                      <label className="text-xs font-bold text-slate-500 uppercase tracking-wider pl-1">API Key (不記錄於本地端)</label>
-                      <div className="relative">
-                        <Key size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-500" />
-                        <input 
-                          type={showApiKey ? 'text' : 'password'} 
-                          value={apiKey} 
-                          onChange={handleApiKeyChange} 
-                          className="w-full pl-10 pr-10 py-3 bg-white/80 border border-slate-200/80 rounded-xl focus:ring-4 focus:ring-indigo-500/20 focus:border-indigo-500 outline-none transition-all text-sm font-mono placeholder:font-sans shadow-sm" 
-                          placeholder="請貼上您的 Google Gemini API Key..." 
-                        />
-                        <button type="button" aria-label={showApiKey ? "隱藏 API Key" : "顯示 API Key"} onClick={() => setShowApiKey(v => !v)} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-700 transition-colors">
-                          {showApiKey ? <EyeOff size={16} /> : <Eye size={16} />}
-                        </button>
+                    <div className="space-y-4">
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-bold text-slate-500 uppercase tracking-wider pl-1">API Key (不記錄於本地端)</label>
+                        <div className="relative">
+                          <Key size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-500" />
+                          <input 
+                            type={showApiKey ? 'text' : 'password'} 
+                            value={apiKey} 
+                            onChange={handleApiKeyChange} 
+                            className="w-full pl-10 pr-10 py-3 bg-white/80 border border-slate-200/80 rounded-xl focus:ring-4 focus:ring-indigo-500/20 focus:border-indigo-500 outline-none transition-all text-sm font-mono placeholder:font-sans shadow-sm" 
+                            placeholder="請貼上您的 Google Gemini API Key..." 
+                          />
+                          <button type="button" aria-label={showApiKey ? "隱藏 API Key" : "顯示 API Key"} onClick={() => setShowApiKey(v => !v)} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-700 transition-colors">
+                            {showApiKey ? <EyeOff size={16} /> : <Eye size={16} />}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between pl-1">
+                          <label className="text-xs font-bold text-slate-500 uppercase tracking-wider">AI 模型調用順序</label>
+                          <div className="inline-flex bg-slate-100 p-0.5 rounded-lg border border-slate-200/70">
+                            <button
+                              type="button"
+                              disabled={isAnalyzing}
+                              onClick={() => setModelOrderMode('default')}
+                              className={`px-2 py-0.5 text-[10px] font-bold rounded-md transition-all cursor-pointer disabled:opacity-50 ${modelOrderMode === 'default' ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500 hover:text-slate-700'}`}
+                            >
+                              預設順序
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isAnalyzing}
+                              onClick={() => setModelOrderMode('custom')}
+                              className={`px-2 py-0.5 text-[10px] font-bold rounded-md transition-all flex items-center gap-1 cursor-pointer disabled:opacity-50 ${modelOrderMode === 'custom' ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500 hover:text-slate-700'}`}
+                            >
+                              <SlidersHorizontal size={10} /> 微調順序
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="bg-white/80 border border-slate-200/80 rounded-xl p-2.5 space-y-1.5 text-xs shadow-xs">
+                          {activeModelOrder.map((m, idx) => (
+                            <div key={m.id} className="flex items-center justify-between gap-2 py-0.5">
+                              <span className="flex items-center gap-2 min-w-0">
+                                <span className={`w-4 h-4 rounded-full flex items-center justify-center text-[10px] font-black shrink-0 ${idx === 0 ? 'bg-indigo-600 text-white' : 'bg-slate-200 text-slate-600'}`}>
+                                  {idx + 1}
+                                </span>
+                                <span className={`truncate ${idx === 0 ? 'font-bold text-slate-900' : 'font-medium text-slate-700'}`}>{m.name}</span>
+                              </span>
+
+                              {modelOrderMode === 'custom' ? (
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    disabled={isAnalyzing}
+                                    onClick={() => toggleCustomModelConfirm(m.id)}
+                                    title="點擊切換是否在調用前詢問"
+                                    className={`text-[10px] px-1.5 py-0.5 rounded font-bold transition-colors cursor-pointer disabled:opacity-50 ${m.requireConfirmation ? 'bg-amber-100 text-amber-700 hover:bg-amber-200' : 'bg-emerald-100 text-emerald-700 hover:bg-emerald-200'}`}
+                                  >
+                                    {m.requireConfirmation ? '詢問' : '自動'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isAnalyzing || idx === 0}
+                                    onClick={() => moveCustomModel(idx, -1)}
+                                    title="上移順位"
+                                    className="p-0.5 rounded bg-white border border-slate-200 text-slate-500 hover:text-indigo-600 hover:border-indigo-200 disabled:opacity-30 cursor-pointer"
+                                  >
+                                    <ChevronUp size={12} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isAnalyzing || idx === activeModelOrder.length - 1}
+                                    onClick={() => moveCustomModel(idx, 1)}
+                                    title="下移順位"
+                                    className="p-0.5 rounded bg-white border border-slate-200 text-slate-500 hover:text-indigo-600 hover:border-indigo-200 disabled:opacity-30 cursor-pointer"
+                                  >
+                                    <ChevronDown size={12} />
+                                  </button>
+                                </div>
+                              ) : (
+                                m.requireConfirmation ? (
+                                  <span className="text-[10px] bg-amber-100 text-amber-700 px-1.5 py-0.5 rounded font-bold shrink-0">調用前詢問</span>
+                                ) : idx === 0 ? (
+                                  <span className="text-[10px] bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded font-bold shrink-0">優先首選</span>
+                                ) : (
+                                  <span className="text-[10px] text-slate-400 font-medium shrink-0">備援</span>
+                                )
+                              )}
+                            </div>
+                          ))}
+
+                          {modelOrderMode === 'custom' && (
+                            <div className="pt-2 mt-1 border-t border-slate-200/70 flex items-center justify-between">
+                              <span className="text-[10px] text-slate-400">可調整順序與詢問設定</span>
+                              <button
+                                type="button"
+                                disabled={isAnalyzing}
+                                onClick={resetCustomModelOrder}
+                                className="text-[10px] font-bold text-indigo-600 hover:text-indigo-800 flex items-center gap-0.5 cursor-pointer disabled:opacity-50"
+                              >
+                                <RotateCcw size={10} /> 重設預設
+                              </button>
+                            </div>
+                          )}
+                        </div>
                       </div>
                     </div>
                   )}
@@ -1582,24 +1808,30 @@ ${syllabusText ? `【參考課本/教材內容】：\n${syllabusText.slice(0, 40
                 </span>
               </div>
               <p className="text-xs text-slate-600 leading-relaxed">
-                前面的快速模型暫無法回應，系統準備切換至最新備援模型 <b>{modelConfirmDialog.modelName}</b> 進行深度分析。
+                前順位模型暫無法連線、額度已達上限或回傳格式無效，系統準備切換至備援模型 <b>{modelConfirmDialog.modelName}</b>（<code>{modelConfirmDialog.modelId}</code>）進行深度分析。
               </p>
             </div>
 
-            <p className="text-xs text-slate-500 mb-6 font-medium leading-relaxed">
-              此模型為最新的高階分析模型，請問是否同意調用？
-            </p>
+            <label className="w-full flex items-center justify-center gap-2 mb-5 text-xs text-slate-600 bg-indigo-50/60 py-2.5 px-3 rounded-xl border border-indigo-100 cursor-pointer select-none font-medium">
+              <input
+                type="checkbox"
+                checked={rememberModelChoice}
+                onChange={(e) => setRememberModelChoice(e.target.checked)}
+                className="rounded text-indigo-600 focus:ring-indigo-500 h-4 w-4 cursor-pointer"
+              />
+              <span>本次作業後續皆允許調用（不再重複詢問）</span>
+            </label>
 
             <div className="w-full flex flex-col gap-2.5">
               <button 
                 onClick={() => {
                   const res = modelConfirmDialog.resolve;
                   setModelConfirmDialog(null);
-                  res('confirm');
+                  res(rememberModelChoice ? 'approve_all' : 'approve');
                 }}
-                className="w-full py-3.5 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 text-white font-bold rounded-xl transition-all shadow-md shadow-indigo-500/20 tracking-wide text-sm active:scale-[0.99]"
+                className="w-full py-3.5 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 text-white font-bold rounded-xl transition-all shadow-md shadow-indigo-500/20 tracking-wide text-sm active:scale-[0.99] cursor-pointer"
               >
-                同意並調用 {modelConfirmDialog.modelName}
+                允許並調用 {modelConfirmDialog.modelName}
               </button>
 
               <button 
@@ -1608,7 +1840,7 @@ ${syllabusText ? `【參考課本/教材內容】：\n${syllabusText.slice(0, 40
                   setModelConfirmDialog(null);
                   res('skip');
                 }}
-                className="w-full py-3 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 font-bold rounded-xl transition-all text-sm active:scale-[0.99]"
+                className="w-full py-3 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 font-bold rounded-xl transition-all text-sm active:scale-[0.99] cursor-pointer"
               >
                 略過此模型，嘗試下一個備援
               </button>
@@ -1619,9 +1851,9 @@ ${syllabusText ? `【參考課本/教材內容】：\n${syllabusText.slice(0, 40
                   setModelConfirmDialog(null);
                   res('cancel');
                 }}
-                className="w-full py-2.5 text-xs text-slate-400 hover:text-slate-600 font-medium transition-colors"
+                className="w-full py-2.5 text-xs text-slate-400 hover:text-slate-600 font-medium transition-colors cursor-pointer"
               >
-                取消本次分析
+                取消作業
               </button>
             </div>
           </div>
